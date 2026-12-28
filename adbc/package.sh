@@ -45,17 +45,23 @@ if [[ "$symbols" != $'AdbcDriverInit\nAdbcDriverMaxcomputeInit' ]]; then
     exit 1
 fi
 if [[ "$platform" == linux_amd64 ]]; then
-    glibc="$(objdump -T "$stage/$library" | sed -nE 's/.*\(GLIBC_([0-9.]+)\).*/\1/p' | sort -Vu | tail -1)"
+    # Inspect ELF version requirements directly. objdump -T formatting
+    # (including the parentheses around version names) varies by toolchain.
+    readelf -W -V "$stage/$library" > "$stage/versions"
+    glibc="$(awk 'match($0, /GLIBC_[0-9.]+/) { print substr($0, RSTART + 6, RLENGTH - 6) }' \
+        "$stage/versions" | sort -Vu | tail -1)"
+    printf 'Maximum required GLIBC version: %s\n' "$glibc" >&2
     if [[ -z "$glibc" || "$(printf '%s\n' "$glibc" 2.17 | sort -V | tail -1)" != 2.17 ]]; then
         echo "The ADBC library must use GLIBC symbols at or below 2.17 (found: $glibc)" >&2
         exit 1
     fi
+    readelf -W -d "$stage/$library" > "$stage/dynamic"
     while read -r dependency; do
         case "$dependency" in
             libc.so.6|libdl.so.2|libm.so.6|libpthread.so.0|libresolv.so.2|librt.so.1|ld-linux-x86-64.so.2) ;;
             *) echo "Unexpected shared library dependency: $dependency" >&2; exit 1 ;;
         esac
-    done < <(objdump -p "$stage/$library" | awk '$1 == "NEEDED" {print $2}')
+    done < <(awk -F '[][]' '/NEEDED/ {print $2}' "$stage/dynamic")
 fi
 
 (
