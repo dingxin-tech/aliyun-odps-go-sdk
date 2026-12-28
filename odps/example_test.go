@@ -18,6 +18,8 @@ package odps_test
 
 import (
 	"log"
+	"os"
+	"testing"
 
 	"github.com/aliyun/aliyun-odps-go-sdk/odps"
 	account2 "github.com/aliyun/aliyun-odps-go-sdk/odps/account"
@@ -34,8 +36,9 @@ var (
 )
 
 func init() {
-	if account == nil {
-		panic("account environments are not set")
+	// These fixtures create tables and a schema on the live service.
+	if !liveServiceEnabled() {
+		return
 	}
 
 	// odpsIns.SetDefaultProjectName("odps_smoke_test")
@@ -46,6 +49,17 @@ func init() {
 	createTableWithComplexData()
 	createSaleDetailTable()
 	createTestSchema()
+}
+
+func requireLiveService(t *testing.T) {
+	t.Helper()
+	if !liveServiceEnabled() {
+		t.Skip("requires MAXCOMPUTE_LIVE_TESTS=1, a live endpoint, and credentials")
+	}
+}
+
+func liveServiceEnabled() bool {
+	return os.Getenv("MAXCOMPUTE_LIVE_TESTS") == "1" && account != nil && endpoint != ""
 }
 
 func createUserTable(tableName string) {

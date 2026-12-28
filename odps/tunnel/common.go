@@ -18,6 +18,7 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"time"
@@ -35,7 +36,6 @@ func addCommonSessionHttpHeader(header http.Header) {
 }
 
 type columnResModel struct {
-	ColumnId     string `json:"column_id"`
 	Comment      string `json:"comment"`
 	DefaultValue string `json:"default_value"`
 	Name         string `json:"name"`
@@ -96,25 +96,40 @@ func (s *schemaResModel) toTableSchema(tableName string) (tableschema.TableSchem
 	return tableSchema, nil
 }
 
-func min(x, y int) int {
-	if x <= y {
-		return x
-	}
-	return y
+// maxRetryAttempts is how many times tunnel.Retry runs its closure.
+const maxRetryAttempts = 3
+
+// retrySleep is a seam: Retry waits through it so tests can observe the backoff
+// without burning real wall-clock time.
+var retrySleep = common.SleepContext
+
+// Retry calls f up to maxRetryAttempts times, waiting 1s and then 2s between
+// the attempts, and returns the error of the last attempt (or nil). Before, the
+// loop also waited 8s after the final failure - 11s of blocking on a request
+// that had already failed three times.
+//
+// It does not look at the error: every failure is retried, including a 4xx that
+// a service will answer the same way on the next attempt. Callers that must not
+// re-send a request on some failures have to check the error themselves.
+func Retry(f func() error) error {
+	return retryContext(context.Background(), f)
 }
 
-func Retry(f func() error) error {
-	// TODO: use tunnel retry strategy and add retry logger
-	sleepTime := int64(1)
+func retryContext(ctx context.Context, f func() error) error {
 	var err error
-	for i := 0; i < 3; i++ {
+	for i := 0; i < maxRetryAttempts; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err = f()
 		if err == nil {
-			break
+			return nil
 		}
-
-		sleepTime *= 1 << i
-		time.Sleep(time.Duration(sleepTime) * time.Second)
+		if i+1 < maxRetryAttempts {
+			if err := retrySleep(ctx, time.Second<<i); err != nil {
+				return err
+			}
+		}
 	}
 	return err
 }

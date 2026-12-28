@@ -20,49 +20,48 @@ import (
 	"context"
 	"database/sql/driver"
 	"log"
-	"strings"
 
 	"github.com/pkg/errors"
 
 	"github.com/aliyun/aliyun-odps-go-sdk/odps"
+	"github.com/aliyun/aliyun-odps-go-sdk/odps/data"
+	"github.com/aliyun/aliyun-odps-go-sdk/odps/options"
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/tunnel"
 )
 
 type connection struct {
-	odpsIns *odps.Odps
-	config  *odps.Config
+	connector      *Connector
+	closeConnector bool
 }
 
-func newConnection(config *odps.Config) *connection {
-	return &connection{
-		odpsIns: config.GenOdps(),
-		config:  config,
-	}
-}
-
-// Begin sql/driver.Conn接口实现，由于odps不支持实物，方法的实现为空
+// Begin reports that MaxCompute does not support database/sql transactions.
 func (c *connection) Begin() (driver.Tx, error) {
-	return nil, nil
+	return nil, ErrTransactionsUnsupported
 }
 
-// Prepare sql/driver.Conn接口实现，由于odps不支持prepare statement, 方法实现为空p
+// Prepare reports that the driver does not support prepared statements.
 func (c *connection) Prepare(string) (driver.Stmt, error) {
-	return nil, nil
+	return nil, ErrPreparedStatementsUnsupported
 }
 
-// Close sql/driver.Conn接口实现，由于odps通过rest接口获取数据, 一个rest连接只会用一次，所以无需关闭
+// Close releases connections owned by a direct Driver.Open call.
+// Pooled connections share the connector's client until DB.Close.
 func (c *connection) Close() error {
+	if c.closeConnector {
+		return c.connector.Close()
+	}
 	return nil
 }
 
-// QueryContext sql/driver.QueryerContext接口实现
+// QueryContext uses ctx for submission, waiting, and reading results. An
+// interrupted operation with a known instance ID returns CanceledError.
 func (c *connection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	sqlStr, err := namedArgQueryToSql(query, args)
+	sqlStr, err := bindSQL(query, args)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	return c.query(sqlStr)
+	return c.queryContext(ctx, sqlStr)
 }
 
 func (c *connection) Query(query string, args []driver.Value) (driver.Rows, error) {
@@ -71,60 +70,38 @@ func (c *connection) Query(query string, args []driver.Value) (driver.Rows, erro
 		return nil, errors.WithStack(err)
 	}
 
-	return c.query(sqlStr)
+	return c.queryContext(context.Background(), sqlStr)
 }
 
-func (c *connection) query(query string) (driver.Rows, error) {
-	// 执行sql task，获取instance
-	ins, err := c.odpsIns.ExecSQlWithHints(query, c.config.Hints)
-	if err != nil {
+func (c *connection) queryContext(ctx context.Context, query string) (driver.Rows, error) {
+	// 提交前先检查一次：ctx 已经取消时不去创建远端 instance。
+	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	// 等待instance结束
-	err = ins.WaitForSuccess()
+	opts := c.connector.options
+	job, err := c.submit(ctx, query)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, instanceError(job, err)
 	}
-
-	// 如果dsn中配置了enableLogview=true，将打印相应logView
-	if value, ok := c.config.Others["enableLogview"]; ok && strings.ToLower(value) == "true" {
-		lv := c.odpsIns.LogView()
-		lvUrl, err := lv.GenerateLogView(ins, 10)
-		if err != nil {
-			return nil, errors.Wrapf(err, "Generate logView failed.")
-		}
-
-		log.Printf("%s\n", lvUrl)
-	}
-
-	// 调用instance tunnel, 下载结果
-	tunnelEndpoint := c.config.TunnelEndpoint
-	if tunnelEndpoint != "" && c.config.TunnelQuotaName != "" {
-		return nil, errors.New(`"tunnelEndpoint" and "tunnelQuotaName" cannot be configured both`)
-	}
-
-	if c.config.TunnelQuotaName != "" {
-		project := c.odpsIns.DefaultProject()
-		tunnelEndpoint, err = project.GetTunnelEndpoint(c.config.TunnelQuotaName)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-	}
-
-	if tunnelEndpoint == "" {
-		project := c.odpsIns.DefaultProject()
-		tunnelEndpoint, err = project.GetTunnelEndpoint()
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-	}
-
-	tunnelIns := tunnel.NewTunnel(c.odpsIns, tunnelEndpoint)
-	projectName := c.odpsIns.DefaultProjectName()
-	session, err := tunnelIns.CreateInstanceResultDownloadSession(projectName, ins.Id())
+	result, err := job.Wait(ctx)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, instanceError(job, err)
+	}
+
+	if opts.EnableLogView {
+		link, err := job.LogView(ctx, 10)
+		if err != nil {
+			return nil, instanceError(job, errors.Wrap(err, "generate LogView"))
+		}
+		log.Printf("%s\n", link)
+	}
+
+	session, err := tunnel.OpenSQLResult(ctx, c.connector.client, result.Ref(), tunnel.ResultOptions{
+		Endpoint: opts.TunnelEndpoint, QuotaName: opts.TunnelQuotaName,
+	})
+	if err != nil {
+		return nil, instanceError(job, err)
 	}
 
 	recordCount := session.RecordCount()
@@ -132,27 +109,65 @@ func (c *connection) query(query string) (driver.Rows, error) {
 		recordCount = 1
 	}
 
-	reader, err := session.OpenRecordReader(0, recordCount, 0, nil)
+	reader, err := session.OpenRecordReaderContext(ctx, 0, recordCount, 0, nil)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		session.CloseIdleConnections()
+		return nil, instanceError(job, err)
 	}
 
 	schema := session.Schema()
 	rows := &rowsReader{
 		columns: schema.Columns,
 		inner:   reader,
+		ctx:     ctx,
+		// 注意取的是 session 里那个 RestClient 的地址：它的 http.Client 是
+		// 惰性建的，值拷贝会拿到一个还没建过连接的副本，关不掉任何东西。
+		releaseIdleConns: session.CloseIdleConnections,
+	}
+	rows.startCancelWatch()
+
+	// 结果下载已经建连，此时若 ctx 已取消，必须自己关掉响应体：
+	// Rows 还没有交给调用方，没有人会再 Close 它。
+	if err := ctx.Err(); err != nil {
+		_ = rows.Close()
+		return nil, instanceError(job, err)
 	}
 
 	return rows, nil
 }
 
+func instanceError(job *odps.SQLJob, err error) error {
+	if job != nil {
+		if ctxErr := contextCancellation(err); ctxErr != nil {
+			return &CanceledError{InstanceID: job.Ref().InstanceID, Err: ctxErr}
+		}
+	}
+
+	return errors.WithStack(err)
+}
+
+// contextCancellation 从错误链里取出 context.Canceled / context.DeadlineExceeded，
+// 没有则返回 nil。
+func contextCancellation(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+
+	return nil
+}
+
+// ExecContext uses ctx for SQL submission and waiting for the instance.
 func (c *connection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	sqlStr, err := namedArgQueryToSql(query, args)
+	sqlStr, err := bindSQL(query, args)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	return c.exec(sqlStr)
+	return c.execContext(ctx, sqlStr)
 }
 
 func (c *connection) Exec(query string, args []driver.Value) (driver.Result, error) {
@@ -161,60 +176,58 @@ func (c *connection) Exec(query string, args []driver.Value) (driver.Result, err
 		return nil, errors.WithStack(err)
 	}
 
-	return c.exec(sqlStr)
+	return c.execContext(context.Background(), sqlStr)
 }
 
-func (c *connection) exec(query string) (driver.Result, error) {
-	// 执行sql task，获取instance
-	ins, err := c.odpsIns.ExecSQlWithHints(query, c.config.Hints)
-	if err != nil {
+func (c *connection) execContext(ctx context.Context, query string) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	// 等待instance结束
-	err = ins.WaitForSuccess()
-	return nil, errors.WithStack(err)
+	job, err := c.submit(ctx, query)
+	if err != nil {
+		return nil, instanceError(job, err)
+	}
+	if _, err := job.Wait(ctx); err != nil {
+		return nil, instanceError(job, err)
+	}
+
+	// odps 不报告受影响行数，但也不能返回 nil：database/sql 会把它原样交给调用方，
+	// res.RowsAffected() 就 panic 在 nil interface 上。
+	return NoResult{}, nil
 }
 
-func namedArgQueryToSql(query string, args []driver.NamedValue) (string, error) {
-	if len(args) == 0 {
-		return query, nil
-	}
-
-	if args[0].Name == "" {
-		values := make([]driver.Value, len(args))
-		for i, arg := range args {
-			values[i] = arg.Value
-		}
-		return positionArgQueryToSql(query, values)
-	}
-
-	namedArgQuery := NewNamedArgQuery(query)
-	for _, arg := range args {
-		namedArgQuery.SetArg(arg.Name, arg.Value)
-	}
-
-	return namedArgQuery.toSql()
+func (c *connection) submit(ctx context.Context, query string) (*odps.SQLJob, error) {
+	return c.connector.client.SubmitSQL(ctx, odps.SQLRequest{
+		Statement: query,
+		Options:   options.SQLTaskOptions{Hints: c.connector.options.Hints},
+	})
 }
 
 func positionArgQueryToSql(query string, args []driver.Value) (string, error) {
-	positionArgQuery := NewPositionArgQuery(query)
-	for _, arg := range args {
-		positionArgQuery.SetArgs(arg)
+	values := make([]driver.NamedValue, len(args))
+	for i, arg := range args {
+		values[i] = driver.NamedValue{Ordinal: i + 1, Value: arg}
 	}
-
-	return positionArgQuery.toSql()
+	return bindSQL(query, values)
 }
 
-// Ping Pinger is an optional interface that may be implemented by a Conn.
-// If a Conn does not implement Pinger, the sql package's DB.Ping and DB.PingContext will check if there is at least one Conn available.
-// If Conn.Ping returns ErrBadConn, DB.Ping and DB.PingContext will remove the Conn from pool.
-//func (c *connection) Ping(ctx context.Context) error {
-//	return driver.ErrBadConn
-//}
+// CheckNamedValue preserves exact MaxCompute decimal values for the binder.
+func (c *connection) CheckNamedValue(value *driver.NamedValue) error {
+	switch value.Value.(type) {
+	case data.Decimal, *data.Decimal:
+		return nil
+	default:
+		return driver.ErrSkip
+	}
+}
 
-// IsValid Validator may be implemented by Conn to allow drivers to signal if a connection is valid or if it should be discarded.
-// If implemented, drivers may return the underlying error from queries, even if the connection should be discarded by the connection pool.
-//func (c *connection) IsValid() bool {
-//	return false
-//}
+// Ping verifies that the current credentials can read the configured project.
+func (c *connection) Ping(ctx context.Context) error {
+	return c.connector.client.Ping(ctx)
+}
+
+var (
+	_ driver.Pinger            = (*connection)(nil)
+	_ driver.NamedValueChecker = (*connection)(nil)
+)
