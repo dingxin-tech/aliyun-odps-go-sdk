@@ -17,6 +17,8 @@
 package odps
 
 import (
+	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -33,6 +35,62 @@ import (
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/common"
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/options"
 )
+
+const (
+	// instanceCreateMaxRetryDuration bounds the wall time CreateTask spends
+	// re-issuing a create request after the service answered 409.
+	instanceCreateMaxRetryDuration = 180 * time.Second
+	// instanceCreateDefaultRetryDelay is waited when the service sends no
+	// Retry-After header, or sends a value the client cannot use.
+	instanceCreateDefaultRetryDelay = 5 * time.Second
+)
+
+// instanceCreateSleep / instanceCreateNow are seams: the create loop waits and
+// measures its retry budget through them, so backoff behaviour can be asserted
+// in tests without burning real wall-clock time.
+var (
+	instanceCreateSleep = common.SleepContext
+	instanceCreateNow   = time.Now
+)
+
+// instanceCreateRetryDelay decides how long CreateTask waits before re-issuing
+// a create request that the service rejected with 409.
+//
+// Retry-After is server controlled, so the value is clamped to what the client
+// is willing to block for:
+//   - missing, unparsable (e.g. an HTTP date), zero or negative values fall
+//     back to instanceCreateDefaultRetryDelay. A zero/negative value would
+//     otherwise make the loop re-send immediately, i.e. hammer the service for
+//     the whole retry budget;
+//   - a value larger than the remaining retry budget is cut down to that
+//     budget. The budget is only checked before waiting, so without this clamp
+//     a single "Retry-After: 86400" would keep the call blocked for a day after
+//     the point where the loop is meant to give up.
+func instanceCreateRetryDelay(header http.Header, remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	delay := instanceCreateDefaultRetryDelay
+
+	if header != nil {
+		if raw := header.Get("Retry-After"); raw != "" {
+			if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil && seconds > 0 {
+				// Compare seconds first: converting an untrusted value to
+				// nanoseconds can overflow and turn the backoff negative.
+				if seconds > int64(remaining/time.Second) {
+					return remaining
+				}
+				delay = time.Duration(seconds) * time.Second
+			}
+		}
+	}
+
+	if delay > remaining {
+		return remaining
+	}
+
+	return delay
+}
 
 // Instances is used to get or create instance(s)
 type Instances struct {
@@ -66,6 +124,10 @@ func (instances *Instances) CreateTaskWithPriority(projectName string, task Task
 
 // CreateTask Create a Task (maybe SQLTask) with options.CreateInstanceOptions
 func (instances *Instances) CreateTask(projectName string, task Task, createInstanceOptions ...*options.CreateInstanceOptions) (*Instance, error) {
+	return instances.createTask(context.Background(), projectName, task, createInstanceOptions...)
+}
+
+func (instances *Instances) createTask(ctx context.Context, projectName string, task Task, createInstanceOptions ...*options.CreateInstanceOptions) (*Instance, error) {
 	var instanceOptions *options.CreateInstanceOptions
 	if len(createInstanceOptions) != 0 {
 		instanceOptions = createInstanceOptions[0]
@@ -131,42 +193,50 @@ func (instances *Instances) CreateTask(projectName string, task Task, createInst
 
 	maxqaOptions := instanceOptions.MaxQAOptions
 	if maxqaOptions.UseMaxQA {
-		if maxqaOptions.SessionID == "" && maxqaOptions.QuotaName == "" {
-			return nil, errors.New("The MaxQA job must provide a SessionID or QuotaName.")
-		}
 		if maxqaOptions.SessionID == "" {
-			id, err := getMaxQASessionID(instances.odpsIns, maxqaOptions.QuotaName, projectName)
+			connInfo, err := getMaxQAConnInfo(ctx, instances.odpsIns, maxqaOptions.QuotaName, projectName, maxqaOptions.FallbackInfo)
 			if err != nil {
 				return nil, err
 			}
-			maxqaOptions.SessionID = id
+			maxqaOptions.SessionID = connInfo.ConnInfo
 		}
 		resource = "/mcqa" + resource
 		headers[common.HttpHeaderMaxQASessionID] = maxqaOptions.SessionID
+		if maxqaOptions.FallbackInfo != nil {
+			fallbackInfoBytes, err := json.Marshal(maxqaOptions.FallbackInfo)
+			if err != nil {
+				return nil, err
+			}
+			headers[common.HttpHeaderODPSFallbackInfos] = string(fallbackInfoBytes)
+		}
 	}
 	var maxqaQueryCookie string
 
-	startTime := time.Now()
-	maxRetryDuration := 180 * time.Second
+	startTime := instanceCreateNow()
 
 	// 循环，直到达到最大重试时间
 	for {
-		err := client.DoXmlWithParseFunc(common.HttpMethod.PostMethod, resource, queryArg, headers, &instanceCreationModel, func(res *http.Response) error {
+		err := client.DoXmlWithParseFuncContext(ctx, common.HttpMethod.PostMethod, resource, queryArg, headers, &instanceCreationModel, func(res *http.Response) error {
 			location := res.Header.Get(common.HttpHeaderLocation)
 
 			if location == "" {
 				return errors.New("invalid response, Location header required")
 			}
 
-			splitAt := strings.LastIndex(location, "/")
-			if splitAt < 0 || splitAt == len(location)-1 {
+			ref, err := url.Parse(location)
+			if err != nil {
 				return errors.New("invalid response, value of Location header is invalid")
 			}
-
-			instanceId = location[splitAt+1:]
-			if res.StatusCode == 409 {
-				return restclient.NewHttpNotOk(res)
+			locationPath := ref.EscapedPath()
+			splitAt := strings.LastIndex(locationPath, "/")
+			if splitAt < 0 || splitAt == len(locationPath)-1 {
+				return errors.New("invalid response, value of Location header is invalid")
 			}
+			id, err := url.PathUnescape(locationPath[splitAt+1:])
+			if err != nil || validateName("instance", id) != nil {
+				return errors.New("invalid response, value of Location header is invalid")
+			}
+			instanceId = id
 			if res.StatusCode == 201 {
 				maxqaQueryCookie = res.Header.Get(common.HttpHeaderMaxQAQueryCookie)
 				return nil
@@ -175,20 +245,33 @@ func (instances *Instances) CreateTask(projectName string, task Task, createInst
 			return errors.WithStack(decoder.Decode(&resModel))
 		})
 		if err != nil {
-			if time.Since(startTime) >= maxRetryDuration {
+			if instanceId != "" {
+				instance := NewInstance(instances.odpsIns, projectName, instanceId)
+				instance.taskNameCommitted = task.GetName()
+				instance.MaxQA.IsMaxQA = maxqaOptions.UseMaxQA
+				instance.MaxQA.SessionID = maxqaOptions.SessionID
+				instance.MaxQA.QueryCookie = maxqaQueryCookie
+				return instance, err
+			}
+
+			// Only a 409 is retried here. Every other failure - transport
+			// error, timeout, 4xx/5xx that is not 409, a response the parse
+			// func could not read - returns to the caller without a second
+			// POST, which is what keeps this retry from duplicating an
+			// instance that the service may already have created.
+			elapsed := instanceCreateNow().Sub(startTime)
+			if elapsed >= instanceCreateMaxRetryDuration {
 				return nil, err
 			}
 			var httpErr restclient.HttpError
-			if errors.As(err, &httpErr) && httpErr.Response.StatusCode == 409 {
-				retryAfter := httpErr.Response.Header.Get("Retry-After")
-				if retryAfter != "" {
-					retryAfterInt, ioErr := strconv.Atoi(retryAfter)
-					if ioErr != nil {
-						retryAfterInt = 5
-					}
-					time.Sleep(time.Second * time.Duration(retryAfterInt))
-				} else {
-					time.Sleep(time.Second * 5)
+			if errors.As(err, &httpErr) && httpErr.StatusCode == 409 {
+				var header http.Header
+				if httpErr.Response != nil {
+					header = httpErr.Response.Header
+				}
+				delay := instanceCreateRetryDelay(header, instanceCreateMaxRetryDuration-elapsed)
+				if err := instanceCreateSleep(ctx, delay); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -197,33 +280,14 @@ func (instances *Instances) CreateTask(projectName string, task Task, createInst
 		instance := NewInstance(instances.odpsIns, projectName, instanceId)
 		instance.taskNameCommitted = task.GetName()
 		instance.taskResults = resModel.Tasks
-		instance.isSync = resModel.Tasks != nil && len(resModel.Tasks) > 0
+		instance.isSync = len(resModel.Tasks) > 0
 		if maxqaOptions.UseMaxQA {
 			instance.MaxQA.IsMaxQA = maxqaOptions.UseMaxQA
 			instance.MaxQA.SessionID = maxqaOptions.SessionID
 			instance.MaxQA.QueryCookie = maxqaQueryCookie
 		}
 
-		if instance.isSync {
-			for _, task := range resModel.Tasks {
-				switch task.Status {
-				case TaskFailed, TaskCancelled, TaskSuspended:
-					results, err := instance.GetResult()
-					if err != nil {
-						return instance, errors.Wrapf(err, "get task %s with status %s", task.Name, task.Status)
-					}
-
-					if len(results) <= 0 {
-						return instance, errors.Errorf("get task %s with status %s", task.Name, task.Status)
-					}
-
-					return instance, errors.New(results[0].Content())
-				case TaskSuccess:
-					continue
-				}
-			}
-		}
-		return instance, nil
+		return instance, inlineResultError(resModel.Tasks)
 	}
 }
 
@@ -238,30 +302,13 @@ func (instances *Instances) List(f func(*Instance), filters ...InsFilterFunc) er
 	}
 
 	client := instances.odpsIns.restClient
-	rb := common.ResourceBuilder{ProjectName: instances.projectName}
-	resources := rb.Instances()
-
-	type ResModel struct {
-		XMLName   xml.Name `xml:"Instances"`
-		Marker    string
-		MaxItems  int
-		Instances []struct {
-			Name      string
-			Owner     string
-			StartTime common.GMTTime
-			EndTime   common.GMTTime `xml:"EndTime"`
-			Status    InstanceStatus
-		} `xml:"Instance"`
-	}
-
-	var resModel ResModel
 	for {
-		err := client.GetWithModel(resources, queryArgs, nil, &resModel)
+		page, err := instancesPage(context.Background(), client, instances.projectName, queryArgs)
 		if err != nil {
 			return err
 		}
 
-		for _, model := range resModel.Instances {
+		for _, model := range page.Items {
 			instance := NewInstance(instances.odpsIns, instances.projectName, model.Name)
 			instance.startTime = time.Time(model.StartTime)
 			instance.endTime = time.Time(model.EndTime)
@@ -271,9 +318,8 @@ func (instances *Instances) List(f func(*Instance), filters ...InsFilterFunc) er
 			f(instance)
 		}
 
-		if resModel.Marker != "" {
-			queryArgs.Set("marker", resModel.Marker)
-			resModel = ResModel{}
+		if page.NextPageToken != "" {
+			queryArgs.Set("marker", page.NextPageToken)
 		} else {
 			break
 		}
@@ -377,22 +423,42 @@ func (instances *Instances) Get(instanceId string) *Instance {
 	return NewInstance(instances.odpsIns, instances.projectName, instanceId)
 }
 
-func getMaxQASessionID(ins *Odps, quotaName string, projectName string) (string, error) {
-	tenantId := ins.Project(projectName).TenantId()
-	resource := "/quotas/" + quotaName
-	queryArgs := make(url.Values, 4)
+type MaxQAConnInfo struct {
+	QuotaName string `json:"quotaNickName"`
+	ConnInfo  string `json:"connInfo"`
+	RegionID  string `json:"regionId"`
+}
+
+func getMaxQAConnInfo(ctx context.Context, ins *Odps, quotaName string, projectName string, fallbackInfo *options.FallbackInfo) (*MaxQAConnInfo, error) {
+	resource := "/connection/mcqa"
+	queryArgs := make(url.Values, 3)
 	queryArgs.Set("project", projectName)
-	queryArgs.Set("version", "wlm")
-	queryArgs.Set("tenant", tenantId)
+	if quotaName != "" {
+		queryArgs.Set("quota", quotaName)
+	}
+	if fallbackInfo != nil {
+		if fallbackInfo.FallbackQuota != "" {
+			queryArgs.Set("fallbackQuota", fallbackInfo.FallbackQuota)
+		}
+		if fallbackInfo.Fallback != "" {
+			queryArgs.Set("fallback", fallbackInfo.Fallback)
+		}
+	}
 
 	request, err := ins.restClient.NewRequestWithUrlQuery(common.HttpMethod.GetMethod, resource, nil, queryArgs)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	response, err := ins.restClient.Do(request)
+	response, err := ins.restClient.Do(request.WithContext(ctx))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	maxqaSessionId := response.Header.Get(common.HttpHeaderMaxQASessionID)
-	return maxqaSessionId, nil
+	defer func() { _ = response.Body.Close() }()
+
+	var connInfo MaxQAConnInfo
+	if err := json.NewDecoder(response.Body).Decode(&connInfo); err != nil {
+		return nil, err
+	}
+
+	return &connInfo, nil
 }

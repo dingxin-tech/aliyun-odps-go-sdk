@@ -86,11 +86,9 @@ func Example() {
 
 		log.Println(ti, si, i, bi, b, f, d)
 	}
-
-	// Output:
 }
 
-func ExampleStructField() {
+func Example_structField() {
 	account := account2.AccountFromEnv()
 	endpoint := restclient.LoadEndpointFromEnv()
 
@@ -133,11 +131,9 @@ func ExampleStructField() {
 			log.Fatalf("%+v", err)
 		}
 	}
-
-	// Output:
 }
 
-func ExampleInsert() {
+func Example_insert() {
 	account := account2.AccountFromEnv()
 	endpoint := restclient.LoadEndpointFromEnv()
 
@@ -189,15 +185,14 @@ func ExampleInsert() {
 		log.Fatalf("%+v", err)
 	}
 
-	_, err = db.Exec("insert into simple_struct values (?);", sql.Named("", odpsStruct.Sql()))
+	_, err = db.Exec("insert into simple_struct values (named_struct('a', cast(? as int), 'b', named_struct('b1', ?)));",
+		simpleStruct.A, simpleStruct.B.B1)
 	if err != nil {
 		log.Fatalf("%+v", err)
 	}
-
-	// Output:
 }
 
-func ExampleCreateTable() {
+func Example_createTable() {
 	account := account2.AccountFromEnv()
 	endpoint := restclient.LoadEndpointFromEnv()
 
@@ -234,10 +229,8 @@ func ExampleCreateTable() {
 		)),
 	)
 
-	_, err = db.Exec("create table if not exists simple_struct (struct_field @f);", sql.Named("f", structType.String()))
+	_, err = db.Exec("create table if not exists simple_struct (struct_field " + structType.String() + ");")
 	if err != nil {
 		log.Fatalf("%+v", err)
 	}
-
-	// Output:
 }

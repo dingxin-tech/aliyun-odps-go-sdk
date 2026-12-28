@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"net/url"
 	"reflect"
 	"sort"
 	"strconv"
@@ -20,7 +19,7 @@ const (
 	PREFIX      = "x-odps-"
 )
 
-var GMT, _ = time.LoadLocation("GMT")
+var GMT = time.FixedZone("GMT", 0)
 
 // GetApiTimestamp 获取格式为 'Fri, 13 Dec 2024 02:57:00 GMT' 的时间戳
 func GetApiTimestamp() (result *string) {
@@ -107,9 +106,9 @@ func buildCanonicalResource(resource *string, params map[string]*string) string 
 			if i > 0 {
 				builder.WriteString("&")
 			}
-			builder.WriteString(url.QueryEscape(key))
-			if value, exists := params[key]; exists && *value != "" {
-				builder.WriteString("=" + url.QueryEscape(*value))
+			builder.WriteString(key)
+			if value := params[key]; value != nil && *value != "" {
+				builder.WriteString("=" + *value)
 			}
 		}
 	}

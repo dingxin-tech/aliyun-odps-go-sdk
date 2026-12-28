@@ -19,10 +19,12 @@ package tunnel
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -50,10 +52,17 @@ type StreamUploadSession struct {
 	CreatePartition     bool
 	QuotaName           string
 	SlotNum             int
-	slotSelector        slotSelector
+	slotSelector        *slotSelector
 	schema              tableschema.TableSchema
 	schemaVersion       int
 	allowSchemaMismatch bool
+
+	// slotsStale is set when a flush fails in a way that says the cached slot
+	// routing information is out of date: the tunnel server a slot points at is
+	// gone, or the slot has been rescheduled. The next flush reloads the slots
+	// before sending, so that a retry does not keep hitting the same dead server.
+	slotsStaleMu sync.Mutex
+	slotsStale   bool
 }
 
 func (su *StreamUploadSession) ResourceUrl() string {
@@ -78,6 +87,14 @@ func CreateStreamUploadSession(
 	restClient restclient.RestClient,
 	opts ...Option,
 ) (*StreamUploadSession, error) {
+	return createStreamUploadSession(projectName, tableName, "", restClient, opts...)
+}
+
+func createStreamUploadSession(
+	projectName, tableName, quotaName string,
+	restClient restclient.RestClient,
+	opts ...Option,
+) (*StreamUploadSession, error) {
 	cfg := newSessionConfig(opts...)
 
 	session := StreamUploadSession{
@@ -89,9 +106,13 @@ func CreateStreamUploadSession(
 		RestClient:          restClient,
 		Columns:             cfg.Columns,
 		CreatePartition:     cfg.CreatePartition,
+		QuotaName:           quotaName,
 		SlotNum:             cfg.SlotNum,
 		schemaVersion:       cfg.SchemaVersion,
 		allowSchemaMismatch: cfg.AllowSchemaMismatch,
+		// created up front and never replaced afterwards, only its content is, so
+		// that goroutines sharing the session never race on the field itself
+		slotSelector: newSlotSelect(nil),
 	}
 
 	req, err := session.newInitiationRequest()
@@ -173,7 +194,7 @@ func (su *StreamUploadSession) newReLoadRequest() (*http.Request, error) {
 	headers := getCommonHeaders()
 
 	resource := su.ResourceUrl()
-	req, err := su.RestClient.NewRequestWithParamsAndHeaders(common.HttpMethod.PostMethod, resource, nil, queryArgs, headers)
+	req, err := su.RestClient.NewRequestWithParamsAndHeaders(common.HttpMethod.GetMethod, resource, nil, queryArgs, headers)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -182,24 +203,20 @@ func (su *StreamUploadSession) newReLoadRequest() (*http.Request, error) {
 
 func (su *StreamUploadSession) loadInformation(req *http.Request, inited bool) error {
 	type ResModel struct {
-		CompressMode  string          `json:"compress_mode"`
-		FileFormat    string          `json:"file_format"`
-		Schema        schemaResModel  `json:"schema"`
-		SessionName   string          `json:"session_name"`
-		Slots         [][]interface{} `json:"slots"`
-		Status        string          `json:"status"`
-		QuotaName     string          `json:"quota_name"`
-		SchemaVersion int             `json:"schema_version"`
+		CompressMode  string              `json:"compress_mode"`
+		FileFormat    string              `json:"file_format"`
+		Schema        schemaResModel      `json:"schema"`
+		SessionName   string              `json:"session_name"`
+		Slots         [][]json.RawMessage `json:"slots"`
+		Status        string              `json:"status"`
+		QuotaName     string              `json:"quota_name"`
+		SchemaVersion json.Number         `json:"schema_version"`
 	}
 
 	var resModel ResModel
 	var requestId string
 	err := su.RestClient.DoWithParseFunc(req, func(res *http.Response) error {
 		requestId = res.Header.Get("x-odps-request-id")
-
-		if res.StatusCode/100 != 2 {
-			return errors.WithStack(restclient.NewHttpNotOk(res))
-		}
 
 		decoder := json.NewDecoder(res.Body)
 		return errors.WithStack(decoder.Decode(&resModel))
@@ -218,9 +235,16 @@ func (su *StreamUploadSession) loadInformation(req *http.Request, inited bool) e
 			return errors.WithStack(err)
 		}
 
+		var version int
+		if resModel.SchemaVersion != "" {
+			version, err = strconv.Atoi(resModel.SchemaVersion.String())
+			if err != nil {
+				return errors.Wrap(err, "invalid stream schema version")
+			}
+		}
 		su.id = resModel.SessionName
 		su.schema = tableSchema
-		su.schemaVersion = resModel.SchemaVersion
+		su.schemaVersion = version
 
 		if resModel.QuotaName != "" {
 			su.QuotaName = resModel.QuotaName
@@ -229,94 +253,206 @@ func (su *StreamUploadSession) loadInformation(req *http.Request, inited bool) e
 
 	slots := make([]slot, len(resModel.Slots))
 	for i, rawSlot := range resModel.Slots {
-		slots[i], err = newSlot(strconv.Itoa(int(rawSlot[0].(float64))), rawSlot[1].(string))
+		if len(rawSlot) != 2 {
+			return errors.Errorf("invalid stream slot %d: expected an ID and server", i)
+		}
+		var id json.Number
+		var server string
+		if err := json.Unmarshal(rawSlot[0], &id); err != nil {
+			return errors.Wrapf(err, "invalid stream slot %d ID", i)
+		}
+		if id == "" {
+			return errors.Errorf("missing stream slot %d ID", i)
+		}
+		if err := json.Unmarshal(rawSlot[1], &server); err != nil {
+			return errors.Wrapf(err, "invalid stream slot %d server", i)
+		}
+		slots[i], err = newSlot(id.String(), server)
 		if err != nil {
 			return errors.WithStack(err)
 		}
 	}
 
-	su.slotSelector = newSlotSelect(slots)
+	// a session without any slot can never flush, fail fast instead of panicking on
+	// the first flush. On a reload an empty list is tolerated: Reset keeps the slots
+	// already loaded, which are still the best routing information available.
+	if inited && len(slots) == 0 {
+		return errors.Errorf(
+			"No slot is returned when creating the stream upload session. RequestId:%s Session ID:%s",
+			requestId, resModel.SessionName,
+		)
+	}
+
+	su.slotSelector.Reset(slots)
 
 	return nil
 }
 
 func (su *StreamUploadSession) flushStream(streamWriter *RecordPackStreamWriter, timeout time.Duration) (string, int, error) {
-	var reader io.ReadCloser
-	var writer io.WriteCloser
-	reader, writer = io.Pipe()
-	currentSlot := su.slotSelector.NextSlot()
+	// a previous flush failed in a way that says the cached routing information is
+	// out of date, refresh it before picking a slot so this attempt does not go to
+	// the same dead server again
+	su.reloadSlotsIfStale()
 
-	conn, err := su.newUploadConnection(reader, writer, currentSlot, streamWriter.DataSize(), streamWriter.RecordCount(), timeout)
+	currentSlot, err := su.slotSelector.NextSlot()
 	if err != nil {
 		return "", 0, errors.WithStack(err)
 	}
 
-	// write bytes to http uploading connection
-	_, err = conn.Writer.Write(streamWriter.buffer.Bytes())
+	reader, writer := io.Pipe()
+
+	conn, err := su.newUploadConnection(reader, writer, currentSlot, streamWriter, timeout)
 	if err != nil {
-		// 在write失败时，如果http请求还未完全发送到server, server会等待http请求完成，造成 conn.closeRes()卡住。
-		// 因为conn.closeRes()会读取http响应流，而server一直在等剩余的http请求内容。
-		// 注意: 这里关掉reader后可能导致writer写数据失败、程序退出而丢失了writer的真实错误原因
+		return "", 0, errors.WithStack(err)
+	}
+
+	_, writeErr := conn.Writer.Write(streamWriter.buffer.Bytes())
+	if writeErr != nil {
+		// Unblock the HTTP request before closing the compressor after an interrupted write.
 		_ = reader.Close()
-		// 显示关闭打开的连接，并在http返回非200状态时，获取实际的http错误
-		closeError := conn.closeRes()
-		if closeError != nil {
-			return "", 0, errors.WithStack(closeError)
-		}
-
-		return "", 0, errors.WithStack(err)
 	}
-	// close http writer
-	err = conn.Writer.Close()
-	if err != nil {
-		closeError := conn.closeRes()
-		if closeError != nil {
-			return "", 0, errors.WithStack(closeError)
-		}
-
-		return "", 0, errors.WithStack(err)
-	}
-
-	// get and close response
+	closeErr := conn.Writer.Close()
+	// A custom compressor may return from Close before closing its destination.
+	// The transport still needs EOF to finish sending the request.
+	_ = writer.Close()
 	rOrE := <-conn.resChan
-
 	if rOrE.err != nil {
-		return "", 0, errors.WithStack(rOrE.err)
+		return "", 0, su.flushFailed(rOrE.err)
 	}
-
 	res := rOrE.res
-
-	if res.StatusCode/100 != 2 {
-		return "", 0, errors.WithStack(restclient.NewHttpNotOk(res))
+	defer func() { _ = res.Body.Close() }()
+	if writeErr != nil {
+		return "", 0, su.flushFailed(writeErr)
+	}
+	if closeErr != nil {
+		return "", 0, su.flushFailed(closeErr)
 	}
 
-	err = res.Body.Close()
-	if err != nil {
-		return "", 0, errors.WithStack(err)
+	// The server has committed the data by now. Everything below only affects the
+	// routing information used by the *next* flush, so none of it may be reported
+	// as a flush failure: the caller would retry and write the same data twice.
+	requestId := res.Header.Get(common.HttpHeaderOdpsRequestId)
+	bytesSent := conn.bytesCount()
+
+	su.refreshSlotRouting(
+		currentSlot,
+		res.Header.Get(common.HttpHeaderOdpsSlotNum),
+		res.Header.Get(common.HttpHeaderRoutedServer),
+	)
+
+	return requestId, bytesSent, nil
+}
+
+// flushFailed marks the slot routing information stale when err says the tunnel
+// server behind the slot is gone, and hands err back to the caller unchanged.
+func (su *StreamUploadSession) flushFailed(err error) error {
+	if slotRoutingIsStale(err) {
+		su.markSlotsStale()
 	}
 
-	slotNumStr := res.Header.Get(common.HttpHeaderOdpsSlotNum)
-	newSlotServer := res.Header.Get(common.HttpHeaderRoutedServer)
+	return errors.WithStack(err)
+}
+
+// slotRoutingIsStale reports whether err means the routing information the flush
+// used is out of date, so the next flush should reload the slots instead of
+// sending to the same server again.
+//
+// The classification follows the java sdk: it reloads the slots on 502 and 504,
+// treats 308 as the slot having been rescheduled, and considers 429 (flow
+// exceeded) and every other 4xx a problem that changing server cannot fix.
+// Transport level failures never carry a status code and are read as the server
+// having gone away.
+func slotRoutingIsStale(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var httpErr restclient.HttpError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusPermanentRedirect, http.StatusBadGateway, http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
+// refreshSlotRouting applies the routing information the tunnel returns with a
+// successful flush. Every failure here is swallowed on purpose, see flushStream:
+// the data is already committed, and routing that stays stale is picked up by the
+// stale mark and reloaded before the next flush.
+func (su *StreamUploadSession) refreshSlotRouting(currentSlot slot, slotNumStr, newSlotServer string) {
 	newSlotNum, err := strconv.Atoi(slotNumStr)
 	if err != nil {
-		return "", 0, errors.WithMessage(err, "invalid slot num get from http odps-tunnel-slot-num header")
+		// without a usable odps-tunnel-slot-num header there is no way to tell
+		// whether the slot map changed, so reload before the next flush
+		su.markSlotsStale()
+		return
 	}
 
 	if newSlotNum != su.slotSelector.SlotNum() {
-		err = su.reloadSlotNum()
-		if err != nil {
-			return "", 0, errors.WithStack(err)
+		if err := su.reloadSlotNum(); err != nil {
+			su.markSlotsStale()
 		}
-	} else if newSlotServer != currentSlot.Server() {
-		err := currentSlot.SetServer(newSlotServer)
-		if err != nil {
-			return "", 0, errors.WithStack(err)
-		}
+
+		return
 	}
-	return res.Header.Get(common.HttpHeaderOdpsRequestId), conn.bytesCount(), nil
+
+	// an absent odps-tunnel-routed-server header means the tunnel did not reschedule
+	// the slot, keep using the server we already have
+	if newSlotServer == "" || newSlotServer == currentSlot.Server() {
+		return
+	}
+
+	if err := su.slotSelector.UpdateServer(currentSlot.id, newSlotServer); err != nil {
+		su.markSlotsStale()
+	}
 }
 
-func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer io.WriteCloser, currentSlot *slot, dataSize int64, recordCount int64, timeout time.Duration) (*httpConnection, error) {
+func (su *StreamUploadSession) markSlotsStale() {
+	su.slotsStaleMu.Lock()
+	defer su.slotsStaleMu.Unlock()
+
+	su.slotsStale = true
+}
+
+// takeSlotsStale clears the stale mark and reports whether it was set, so that
+// concurrent flushes of a shared session send a single reload between them.
+func (su *StreamUploadSession) takeSlotsStale() bool {
+	su.slotsStaleMu.Lock()
+	defer su.slotsStaleMu.Unlock()
+
+	stale := su.slotsStale
+	su.slotsStale = false
+
+	return stale
+}
+
+// reloadSlotsIfStale reloads the slots when a previous flush found the routing
+// information out of date. The reload is best effort: when it fails the mark is
+// put back, and the flush goes on with the slots at hand. Failing the flush here
+// instead would turn one unreachable tunnel server into a session that cannot
+// write at all, even though the other slots may well be healthy.
+func (su *StreamUploadSession) reloadSlotsIfStale() {
+	if !su.takeSlotsStale() {
+		return
+	}
+
+	if err := su.reloadSlotNum(); err != nil {
+		su.markSlotsStale()
+	}
+}
+
+func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer io.WriteCloser, currentSlot slot, pack *RecordPackStreamWriter, timeout time.Duration) (*httpConnection, error) {
+	client, err := su.uploadClient(currentSlot, timeout)
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, err
+	}
 	queryArgs := make(url.Values, 5)
 	queryArgs.Set("uploadid", su.id)
 	queryArgs.Set("slotid", currentSlot.id)
@@ -328,9 +464,7 @@ func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer 
 		queryArgs.Set("partition", su.partitionKey)
 	}
 
-	if recordCount > 0 {
-		queryArgs.Set("record_count", strconv.FormatInt(recordCount, 10))
-	}
+	queryArgs.Set("record_count", strconv.FormatInt(pack.RecordCount(), 10))
 
 	if len(su.Columns) > 0 {
 		queryArgs.Set("zorder_columns", strings.Join(su.Columns, ","))
@@ -342,11 +476,8 @@ func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer 
 	queryArgs.Set("check_latest_schema", strconv.FormatBool(!su.allowSchemaMismatch))
 
 	headers := getCommonHeaders()
-	if dataSize < 0 {
-		headers[common.HttpHeaderTransferEncoding] = "chunked"
-	} else {
-		headers[common.HttpHeaderContentLength] = strconv.FormatInt(dataSize, 10)
-	}
+	headers["odps-tunnel-retry-trace-id"] = pack.retryTraceID
+	headers[common.HttpHeaderContentLength] = strconv.FormatInt(pack.DataSize(), 10)
 	headers[common.HttpHeaderContentType] = "application/octet-stream"
 	headers[common.HttpHeaderOdpsSlotNum] = strconv.Itoa(su.slotSelector.SlotNum())
 
@@ -356,7 +487,7 @@ func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer 
 	headers[common.HttpHeaderRoutedServer] = currentSlot.Server()
 
 	resource := su.ResourceUrl()
-	req, err := su.RestClient.NewRequestWithParamsAndHeaders(common.HttpMethod.PutMethod, resource, reader, queryArgs, headers)
+	req, err := client.NewRequestWithParamsAndHeaders(common.HttpMethod.PutMethod, resource, reader, queryArgs, headers)
 	if err != nil {
 		// Close the pipe resources if request creation fails to prevent resource leak
 		_ = reader.Close()
@@ -364,33 +495,48 @@ func (su *StreamUploadSession) newUploadConnection(reader io.ReadCloser, writer 
 		return nil, errors.WithStack(err)
 	}
 
-	resChan := make(chan resOrErr)
+	resChan := make(chan resOrErr, 1)
 	go func() {
-		endpoint := su.RestClient.Endpoint()
-		if su.P2PMode {
-			defaultEndpoint, _ := url.Parse(su.RestClient.Endpoint())
-
-			newUrl := url.URL{
-				Scheme: defaultEndpoint.Scheme,
-				Host:   currentSlot.ip,
-			}
-
-			endpoint = newUrl.String()
-		}
-
-		client := restclient.NewOdpsRestClient(su.RestClient, endpoint)
-		client.TcpConnectionTimeout = su.RestClient.TcpConnectionTimeout
-		client.HttpTimeout = su.RestClient.HttpTimeout
-		if timeout > 0 {
-			client.HttpTimeout = timeout
-		}
-
+		defer func() { _ = reader.Close() }()
 		res, err := client.Do(req)
 		resChan <- resOrErr{err: err, res: res}
 	}()
 
 	httpConn := newHttpConnection(writer, resChan, su.Compressor)
 	return httpConn, nil
+}
+
+func (su *StreamUploadSession) uploadClient(currentSlot slot, timeout time.Duration) (restclient.RestClient, error) {
+	address := su.RestClient.Endpoint()
+	if !su.P2PMode {
+		if timeout <= 0 {
+			return su.RestClient, nil
+		}
+	} else {
+		endpoint, err := url.Parse(address)
+		if err != nil {
+			return restclient.RestClient{}, errors.Wrap(err, "parse stream upload endpoint")
+		}
+		port := endpoint.Port()
+		endpoint.Host = currentSlot.ip
+		if port != "" {
+			endpoint.Host = net.JoinHostPort(currentSlot.ip, port)
+		} else if strings.Contains(currentSlot.ip, ":") {
+			endpoint.Host = "[" + currentSlot.ip + "]"
+		}
+		address = endpoint.String()
+	}
+	client := su.RestClient.NewForEndpoint(address)
+	client.HttpTimeout = su.RestClient.HttpTimeout
+	if timeout > 0 {
+		client.HttpTimeout = timeout
+	}
+	client.TcpConnectionTimeout = su.RestClient.TcpConnectionTimeout
+	client.DnsCacheExpireTime = su.RestClient.DnsCacheExpireTime
+	client.DisableCompression = su.RestClient.DisableCompression
+	client.SetUserAgent(su.RestClient.UserAgent())
+	client.DisableKeepAlives = true
+	return client, nil
 }
 
 func (su *StreamUploadSession) reloadSlotNum() error {

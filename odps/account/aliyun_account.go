@@ -26,15 +26,16 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/common"
 )
 
-var corporation = "aliyun"
+var corporation atomic.Pointer[string]
 
 func SetCorporation(corp string) {
-	corporation = corp
+	corporation.Store(&corp)
 }
 
 type AliyunAccount struct {
@@ -59,31 +60,71 @@ func NewAliyunAccount(accessId string, accessKey string, regionId ...string) *Al
 }
 
 func AliyunAccountFromEnv() *AliyunAccount {
-	account := AliyunAccount{}
-
-	if accessId, found := os.LookupEnv("ALIBABA_CLOUD_ACCESS_KEY_ID"); found {
-		account.accessId = accessId
-	}
-
-	if accessKey, found := os.LookupEnv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"); found {
-		account.accessKey = accessKey
-	}
-
-	return &account
+	return NewAliyunAccount(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"), os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
 }
 
-func AccountFromEnv() Account {
-	accessId, found := os.LookupEnv("ALIBABA_CLOUD_ACCESS_KEY_ID")
-	accessKey, found := os.LookupEnv("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+// lookupCredentialEnv reads one credential environment variable and reports
+// whether it holds a usable value. A variable that is exported but empty, or
+// holds nothing but whitespace, counts as not configured: that is how a missing
+// value usually shows up in a container or in a script that interpolated an empty
+// variable, and signing with it only surfaces later as a service-side 4xx far
+// away from the configuration that caused it.
+//
+// The value itself is returned untouched. This reports whether a credential is
+// configured; it does not repair one.
+func lookupCredentialEnv(key string) (string, bool) {
+	value, found := os.LookupEnv(key)
 	if !found {
+		return "", false
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", false
+	}
+
+	return value, true
+}
+
+// AccountFromEnv builds an account from ALIBABA_CLOUD_ACCESS_KEY_ID,
+// ALIBABA_CLOUD_ACCESS_KEY_SECRET and, for a temporary credential,
+// ALIBABA_CLOUD_SECURITY_TOKEN.
+//
+// It returns nil unless both the access key id and the secret are exported and
+// non-blank, so `AccountFromEnv() != nil` means "there is a key pair here that
+// can be signed with" and nothing more. Whether that key pair is accepted, whether
+// the project exists and whether the endpoint is reachable are only known by the
+// service, so a caller that needs a "this configuration works" answer has to make
+// a request (or check the account it built by itself).
+//
+// Two shapes changed relative to the previous implementation, and they do not
+// change in the same direction:
+//
+//   - An incomplete key pair (id or secret missing, empty or blank) returns nil.
+//     A caller that treats nil as "not configured, use my other credential source"
+//     now takes that fallback instead of signing with empty credential material.
+//   - A complete key pair plus an exported-but-blank ALIBABA_CLOUD_SECURITY_TOKEN
+//     returns a non-nil *AliyunAccount. That is a configuration that counts, not a
+//     nil, so it does not activate a nil-based fallback. Dropping the blank token
+//     only selects the Aliyun account and its signing path; it cannot turn a
+//     temporary AccessKey pair into usable permanent credentials, and whether the
+//     pair is accepted is still the service's answer.
+//
+// nil is a signal, not graceful failure handling. Handing a nil Account to
+// odps.NewOdps or restclient.NewOdpsRestClient panics on the first request,
+// because RestClient embeds account.Account and calls through it when signing, so
+// the nil check belongs before the client is built. See the credential section of
+// README.md for that migration example.
+func AccountFromEnv() Account {
+	accessId, accessIdFound := lookupCredentialEnv("ALIBABA_CLOUD_ACCESS_KEY_ID")
+	accessKey, accessKeyFound := lookupCredentialEnv("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+	if !accessIdFound || !accessKeyFound {
 		return nil
 	}
-	securityToken, found := os.LookupEnv("ALIBABA_CLOUD_SECURITY_TOKEN")
-	if found {
+
+	if securityToken, tokenFound := lookupCredentialEnv("ALIBABA_CLOUD_SECURITY_TOKEN"); tokenFound {
 		return NewStsAccount(accessId, accessKey, securityToken)
-	} else {
-		return NewAliyunAccount(accessId, accessKey)
 	}
+
+	return NewAliyunAccount(accessId, accessKey)
 }
 
 func (account *AliyunAccount) AccessId() string {
@@ -103,13 +144,30 @@ func (account *AliyunAccount) GetType() Provider {
 }
 
 func (account *AliyunAccount) SignRequest(req *http.Request, endpoint string) error {
-	canonicalString := account.buildCanonicalString(req, endpoint)
+	if account.accessId == "" || account.accessKey == "" {
+		return errIncompleteCredential
+	}
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("odps account: request URL is required for signing")
+	}
+	base, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("odps account: invalid signing endpoint: %w", err)
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	canonicalString := account.buildCanonicalString(req, strings.TrimRight(base.Path, "/"))
 	// Generate signature
 	var signature string
 	if account.regionId == "" {
 		signature = account.generateSignatureV2(canonicalString.Bytes())
 	} else {
-		signature = account.generateSignatureV4(canonicalString.Bytes(), account.regionId)
+		date, err := http.ParseTime(req.Header.Get(common.HttpHeaderDate))
+		if err != nil {
+			date = time.Now()
+		}
+		signature = account.generateSignatureV4(canonicalString.Bytes(), account.regionId, date.UTC().Format("20060102"))
 	}
 	// Set authorization header
 	req.Header.Set(common.HttpHeaderAuthorization, signature)
@@ -117,7 +175,7 @@ func (account *AliyunAccount) SignRequest(req *http.Request, endpoint string) er
 }
 
 // buildCanonicalString constructs canonical string for ODPS signature
-func (account *AliyunAccount) buildCanonicalString(req *http.Request, endpoint string) bytes.Buffer {
+func (account *AliyunAccount) buildCanonicalString(req *http.Request, basePath string) bytes.Buffer {
 	var msg bytes.Buffer
 
 	// Write HTTP method
@@ -136,7 +194,7 @@ func (account *AliyunAccount) buildCanonicalString(req *http.Request, endpoint s
 	msg.WriteString(account.buildCanonicalHeaders(req.Header))
 
 	// Write canonical resource
-	msg.WriteString(account.buildCanonicalResource(req, endpoint))
+	msg.WriteString(account.buildCanonicalResource(req, basePath))
 	return msg
 }
 
@@ -164,17 +222,14 @@ func (account *AliyunAccount) buildCanonicalHeaders(headers http.Header) string 
 }
 
 // buildCanonicalResource constructs canonical resource path for ODPS signature
-func (account *AliyunAccount) buildCanonicalResource(req *http.Request, endpoint string) string {
+func (account *AliyunAccount) buildCanonicalResource(req *http.Request, basePath string) string {
 	var resBuf bytes.Buffer
-	parsedEndpoint, _ := url.Parse(endpoint)
-	basePath := parsedEndpoint.Path
 
-	// Handle path normalization
-	if strings.HasPrefix(req.URL.Path, basePath) {
-		resBuf.WriteString(req.URL.Path[len(basePath):])
-	} else {
-		resBuf.WriteString(req.URL.Path)
+	resource := req.URL.Path
+	if resource == basePath || strings.HasPrefix(resource, basePath+"/") {
+		resource = strings.TrimPrefix(resource, basePath)
 	}
+	resBuf.WriteString(resource)
 
 	// Handle query parameters
 	queryParams := req.URL.Query()
@@ -220,15 +275,19 @@ func hmacsha256(key, data []byte) []byte {
 }
 
 // generateSignature creates the final authorization signature V4
-func (account *AliyunAccount) generateSignatureV4(data []byte, regionName string) string {
-	currentDate := time.Now().UTC().Format("20060102")
-	credential := fmt.Sprintf("%s/%s/%s/odps/%s_v4_request", account.accessId, currentDate, regionName, corporation)
+func (account *AliyunAccount) generateSignatureV4(data []byte, regionName, signingDate string) string {
+	corp := "aliyun"
+	if configured := corporation.Load(); configured != nil {
+		corp = *configured
+	}
+	scope := corp + "_v4_request"
+	credential := fmt.Sprintf("%s/%s/%s/odps/%s", account.accessId, signingDate, regionName, scope)
 
-	kSecret := []byte(corporation + "_v4" + account.accessKey)
-	kDate := hmacsha256(kSecret, []byte(currentDate))
+	kSecret := []byte(corp + "_v4" + account.accessKey)
+	kDate := hmacsha256(kSecret, []byte(signingDate))
 	kRegion := hmacsha256(kDate, []byte(regionName))
 	kService := hmacsha256(kRegion, []byte("odps"))
-	signatureKey := hmacsha256(kService, []byte(corporation+"_v4_request"))
+	signatureKey := hmacsha256(kService, []byte(scope))
 	signature := base64HmacSha1(signatureKey, data)
 	return "ODPS " + credential + ":" + signature
 }

@@ -17,15 +17,18 @@
 package odps
 
 import (
-	"encoding/json"
+	"context"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/pkg/errors"
 
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/common"
+	"github.com/aliyun/aliyun-odps-go-sdk/odps/options"
 	"github.com/aliyun/aliyun-odps-go-sdk/odps/tableschema"
 )
 
@@ -64,35 +67,28 @@ func (ts *Tables) List(f func(*Table, error), filters ...TFilterFunc) {
 		}
 	}
 
-	rb := common.ResourceBuilder{ProjectName: ts.projectName}
-	resource := rb.Tables()
 	client := ts.odpsIns.restClient
 
-	type ResModel struct {
-		XMLName  xml.Name     `xml:"Tables"`
-		Tables   []tableModel `xml:"Table"`
-		Marker   string
-		MaxItems int
-	}
-
-	var resModel ResModel
 	for {
-		err := client.GetWithModel(resource, queryArgs, nil, &resModel)
+		page, err := tablesPage(context.Background(), client, ts.projectName, queryArgs)
 		if err != nil {
 			f(nil, err)
 			break
 		}
 
-		for _, tableModel := range resModel.Tables {
+		for _, tableModel := range page.Items {
 			table := NewTable(ts.odpsIns, ts.projectName, ts.schemaName, tableModel.Name)
-			table.model.Owner = tableModel.Owner
+			tableModel.ProjectName = ts.projectName
+			if tableModel.SchemaName == "" {
+				tableModel.SchemaName = ts.schemaName
+			}
+			table.model = tableModel
 
 			f(table, nil)
 		}
 
-		if resModel.Marker != "" {
-			queryArgs.Set("marker", resModel.Marker)
-			resModel = ResModel{}
+		if page.NextPageToken != "" {
+			queryArgs.Set("marker", page.NextPageToken)
 		} else {
 			break
 		}
@@ -171,31 +167,7 @@ func (ts *Tables) Create(
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if hints == nil {
-		hints = make(map[string]string)
-	}
-	if ts.schemaName == "" {
-		hints["odps.namespace.schema"] = "false"
-	} else {
-		hints["odps.namespace.schema"] = "true"
-	}
-
-	task := NewSqlTask("SQLCreateTableTask", sql, hints)
-
-	// TODO rm aliases
-	if alias != nil {
-		aliasJson, _ := json.Marshal(alias)
-		task.AddProperty("aliases", string(aliasJson))
-	}
-
-	instances := NewInstances(ts.odpsIns, ts.projectName)
-
-	ins, err := instances.CreateTask(ts.projectName, &task)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	return errors.WithStack(ins.WaitForSuccess())
+	return ts.runDDL("SQLCreateTableTask", sql, ts.namespaceHints(hints), alias)
 }
 
 // CreateExternal create external table, the schema can be build with tableschema.SchemaBuilder
@@ -211,28 +183,7 @@ func (ts *Tables) CreateExternal(
 		return errors.WithStack(err)
 	}
 
-	if hints == nil {
-		hints = make(map[string]string)
-	}
-	if ts.schemaName == "" {
-		hints["odps.namespace.schema"] = "false"
-	} else {
-		hints["odps.namespace.schema"] = "true"
-	}
-	task := NewSqlTask("SQLCreateExternalTableTask", sql, hints)
-
-	if alias != nil {
-		aliasJson, _ := json.Marshal(hints)
-		task.AddProperty("aliases", string(aliasJson))
-	}
-
-	instances := NewInstances(ts.odpsIns, ts.projectName)
-
-	i, err := instances.CreateTask(ts.projectName, &task)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	return errors.WithStack(i.WaitForSuccess())
+	return ts.runDDL("SQLCreateExternalTableTask", sql, ts.namespaceHints(hints), alias)
 }
 
 func (ts *Tables) CreateView(schema tableschema.TableSchema,
@@ -240,19 +191,7 @@ func (ts *Tables) CreateView(schema tableschema.TableSchema,
 	createIfNotExists,
 	buildDeferred bool,
 ) error {
-	sql, err := schema.ToViewSQLString(ts.projectName, ts.schemaName, orReplace, createIfNotExists, buildDeferred)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	task := NewSqlTask("SQLCreateViewTask", sql, nil)
-	instances := NewInstances(ts.odpsIns, ts.projectName)
-
-	i, err := instances.CreateTask(ts.projectName, &task)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	return errors.WithStack(i.WaitForSuccess())
+	return ts.CreateViewWithHints(schema, orReplace, createIfNotExists, buildDeferred, nil)
 }
 
 func (ts *Tables) CreateViewWithHints(schema tableschema.TableSchema,
@@ -266,14 +205,7 @@ func (ts *Tables) CreateViewWithHints(schema tableschema.TableSchema,
 		return errors.WithStack(err)
 	}
 
-	task := NewSqlTask("SQLCreateViewTask", sql, hints)
-	instances := NewInstances(ts.odpsIns, ts.projectName)
-
-	i, err := instances.CreateTask(ts.projectName, &task)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	return errors.WithStack(i.WaitForSuccess())
+	return ts.runDDL("SQLCreateViewTask", sql, hints, nil)
 }
 
 func (ts *Tables) CreateWithDataHub(
@@ -291,35 +223,19 @@ func (ts *Tables) CreateWithDataHub(
 	sb.WriteString(sql)
 
 	if schema.Lifecycle > 0 {
-		sb.WriteString(fmt.Sprintf("\nlifecycle %d", schema.Lifecycle))
+		_, _ = fmt.Fprintf(&sb, "\nlifecycle %d", schema.Lifecycle)
 	}
 
-	sb.WriteString(fmt.Sprintf("\ninto %d shards", shardNum))
-	sb.WriteString(fmt.Sprintf("\nhubLifecycle %d", hubLifecycle))
+	_, _ = fmt.Fprintf(&sb, "\ninto %d shards", shardNum)
+	_, _ = fmt.Fprintf(&sb, "\nhubLifecycle %d", hubLifecycle)
 	sb.WriteRune(';')
 
-	hints := make(map[string]string)
-	if ts.schemaName == "" {
-		hints["odps.namespace.schema"] = "false"
-	} else {
-		hints["odps.namespace.schema"] = "true"
-	}
-	task := NewSqlTask("SQLCreateTableTaskWithDataHub", sb.String(), hints)
-
-	instances := NewInstances(ts.odpsIns, ts.projectName)
-	i, err := instances.CreateTask(ts.projectName, &task)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	return errors.WithStack(i.WaitForSuccess())
+	return ts.runDDL("SQLCreateTableTaskWithDataHub", sb.String(), ts.namespaceHints(nil), nil)
 }
 
 // Delete delete table
 func (ts *Tables) Delete(tableName string, ifExists bool) error {
 	var sqlBuilder strings.Builder
-	hints := make(map[string]string)
-	hints["odps.namespace.schema"] = "false"
 	sqlBuilder.WriteString("drop table")
 	if ifExists {
 		sqlBuilder.WriteString(" if exists")
@@ -329,16 +245,26 @@ func (ts *Tables) Delete(tableName string, ifExists bool) error {
 	sqlBuilder.WriteString(ts.projectName)
 	sqlBuilder.WriteRune('.')
 	if ts.schemaName != "" {
-		hints["odps.namespace.schema"] = "true"
 		sqlBuilder.WriteString("`" + ts.schemaName + "`")
 		sqlBuilder.WriteRune('.')
 	}
 	sqlBuilder.WriteString("`" + tableName + "`")
 	sqlBuilder.WriteString(";")
 
-	sqlTask := NewSqlTask("SQLDropTableTask", sqlBuilder.String(), hints)
+	return ts.runDDL("SQLDropTableTask", sqlBuilder.String(), ts.namespaceHints(nil), nil)
+}
+
+func (ts *Tables) namespaceHints(hints map[string]string) map[string]string {
+	settings := make(map[string]string, len(hints)+1)
+	maps.Copy(settings, hints)
+	settings["odps.namespace.schema"] = strconv.FormatBool(ts.schemaName != "")
+	return settings
+}
+
+func (ts *Tables) runDDL(name, query string, hints, aliases map[string]string) error {
+	task := NewSQLTaskWithOptions(query, &options.SQLTaskOptions{TaskName: name, Hints: hints, Aliases: aliases})
 	instances := NewInstances(ts.odpsIns, ts.projectName)
-	i, err := instances.CreateTask(ts.projectName, &sqlTask)
+	i, err := instances.CreateTask(ts.projectName, &task)
 	if err != nil {
 		return errors.WithStack(err)
 	}
